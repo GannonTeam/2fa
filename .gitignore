@@ -1,0 +1,60 @@
+# Development secrets — must never be committed
+appsettings.Development.json
+Backend/appsettings.Development.json
+
+# .NET build output
+bin/
+obj/
+*.user
+*.suo
+.vs/
+*.swp
+
+# NuGet packages
+packages/
+*.nupkg
+
+# Environment files
+.env
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Unity
+Library/
+Temp/
+Logs/
+UserSettings/
+MemoryCaptures/
+Recordings/
+*.pidb
+*.booproj
+*.svd
+*.pdb
+*.mdb
+*.opendb
+*.VC.db
+*.pidb.meta
+*.pdb.meta
+*.mdb.meta
+sysinfo.txt
+*.apk
+*.aab
+*.unitypackage
+*.app
+crashlytics-build.properties
+Assets/AddressableAssetsData/**/AddressableAssetSettings.asset
+
+# Claude Code / Gemini AI tooling
+.claude/
+.gemini/
+.tmp/
+
+# Agent pipeline artifacts
+handoffs/
+batches/
+AlwaysReadMeBeforeMoreAgents.md
+database-schema-for-2fa-system.md
+GHIToPost.md
+suggested-briefs.md
