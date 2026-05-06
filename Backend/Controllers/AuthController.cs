@@ -1,4 +1,3 @@
-// IMPORTANT: Never log request.Password or request.NewPassword at any log level.
 using System.IdentityModel.Tokens.Jwt;
 using System.Security.Claims;
 using System.Security.Cryptography;
@@ -8,9 +7,6 @@ using Backend.DTOs;
 using Backend.Models;
 using Backend.Services;
 using Backend.Settings;
-using Fido2NetLib;
-using Fido2NetLib.Objects;
-using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
@@ -19,42 +15,36 @@ using Microsoft.IdentityModel.Tokens;
 namespace Backend.Controllers;
 
 [ApiController]
-[Route("[controller]")]
+[Route("api/auth")]
 public class AuthController : ControllerBase
 {
     private readonly AppDbContext _db;
     private readonly IPasswordHasher _hasher;
-    private readonly IEmailService _emailService;
+    private readonly IOptions<JwtSettings> _jwtSettings;
     private readonly IRateLimitService _rateLimitService;
     private readonly IVerifyRateLimitService _verifyRateLimitService;
+    private readonly IEmailService _emailService;
     private readonly ITwoFactorCodeService _twoFactorCodeService;
     private readonly ILogger<AuthController> _logger;
-    private readonly IOptions<JwtSettings> _jwtSettings;
-    private readonly IFido2 _fido2;
-    private readonly IPasskeyChallengeStore _challengeStore;
 
     public AuthController(
         AppDbContext db,
         IPasswordHasher hasher,
-        IEmailService emailService,
+        IOptions<JwtSettings> jwtSettings,
         IRateLimitService rateLimitService,
         IVerifyRateLimitService verifyRateLimitService,
+        IEmailService emailService,
         ITwoFactorCodeService twoFactorCodeService,
-        ILogger<AuthController> logger,
-        IOptions<JwtSettings> jwtSettings,
-        IFido2 fido2,
-        IPasskeyChallengeStore challengeStore)
+        ILogger<AuthController> logger)
     {
         _db = db;
         _hasher = hasher;
-        _emailService = emailService;
+        _jwtSettings = jwtSettings;
         _rateLimitService = rateLimitService;
         _verifyRateLimitService = verifyRateLimitService;
+        _emailService = emailService;
         _twoFactorCodeService = twoFactorCodeService;
         _logger = logger;
-        _jwtSettings = jwtSettings;
-        _fido2 = fido2;
-        _challengeStore = challengeStore;
     }
 
     // POST /auth/signup
@@ -124,6 +114,17 @@ public class AuthController : ControllerBase
             return Unauthorized(new { error = "Invalid credentials." });
         }
 
+        // Step 3.5: Check for trusted device (Remember Me)
+        _logger.LogInformation("Checking if device is trusted for user {Email}", user.Email);
+        if (IsDeviceTrusted(user))
+        {
+            _logger.LogInformation("Device IS trusted for user {Email}. Bypassing 2FA.", user.Email);
+            var tokenString = GenerateJwtToken(user);
+            // IRateLimitService does not have ResetAsync, but we can assume login success is handled
+            return Ok(new { token = tokenString, message = "Logged in from trusted device." });
+        }
+        _logger.LogInformation("Device NOT trusted for user {Email}. Proceeding to 2FA.", user.Email);
+
         // Step 4: Generate and store a 6-digit 2FA code via service.
         string codeStr = await _twoFactorCodeService.GenerateAndStoreAsync(user.Id);
 
@@ -169,6 +170,30 @@ public class AuthController : ControllerBase
         }
 
         // Step 4: Issue a JWT session token now that 2FA is verified.
+        await _verifyRateLimitService.ResetAsync(user.Id);
+        var tokenString = GenerateJwtToken(user);
+
+        _logger.LogInformation("Verifying 2FA for user {Email}. RememberMe is {RememberMe}", user.Email, request.RememberMe);
+
+        if (request.RememberMe)
+        {
+            _logger.LogInformation("Setting trusted_device cookie for user {Email}", user.Email);
+            var trustedToken = GenerateTrustedDeviceToken(user);
+            var cookieOptions = new CookieOptions
+            {
+                HttpOnly = true,
+                Secure = true, // Use true for production HTTPS
+                SameSite = SameSiteMode.Strict,
+                Expires = DateTime.UtcNow.AddDays(30)
+            };
+            Response.Cookies.Append("trusted_device", trustedToken, cookieOptions);
+        }
+
+        return Ok(new { token = tokenString });
+    }
+
+    private string GenerateJwtToken(User user)
+    {
         var settings = _jwtSettings.Value;
         var key = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(settings.Key));
         var creds = new SigningCredentials(key, SecurityAlgorithms.HmacSha256);
@@ -188,10 +213,76 @@ public class AuthController : ControllerBase
             expires:            DateTime.UtcNow.AddMinutes(settings.ExpiryMinutes),
             signingCredentials: creds);
 
-        var tokenString = new JwtSecurityTokenHandler().WriteToken(token);
+        return new JwtSecurityTokenHandler().WriteToken(token);
+    }
 
-        await _verifyRateLimitService.ResetAsync(user.Id);
-        return Ok(new { token = tokenString });
+    private string GenerateTrustedDeviceToken(User user)
+    {
+        var settings = _jwtSettings.Value;
+        var key = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(settings.Key));
+        var creds = new SigningCredentials(key, SecurityAlgorithms.HmacSha256);
+
+        var claims = new[]
+        {
+            new Claim(JwtRegisteredClaimNames.Sub, user.Id.ToString()),
+            new Claim("purpose", "trusted_device")
+        };
+
+        var token = new JwtSecurityToken(
+            issuer:             settings.Issuer,
+            audience:           settings.Audience,
+            claims:             claims,
+            expires:            DateTime.UtcNow.AddDays(30),
+            signingCredentials: creds);
+
+        return new JwtSecurityTokenHandler().WriteToken(token);
+    }
+
+    private bool IsDeviceTrusted(User user)
+    {
+        if (!Request.Cookies.TryGetValue("trusted_device", out string? token))
+        {
+            _logger.LogInformation("No trusted_device cookie found for user {Email}", user.Email);
+            return false;
+        }
+
+        var settings = _jwtSettings.Value;
+        var tokenHandler = new JwtSecurityTokenHandler();
+        var key = Encoding.UTF8.GetBytes(settings.Key);
+
+        try
+        {
+            tokenHandler.ValidateToken(token, new TokenValidationParameters
+            {
+                ValidateIssuerSigningKey = true,
+                IssuerSigningKey         = new SymmetricSecurityKey(key),
+                ValidateIssuer           = true,
+                ValidIssuer              = settings.Issuer,
+                ValidateAudience         = true,
+                ValidAudience            = settings.Audience,
+                ClockSkew                = TimeSpan.Zero
+            }, out SecurityToken validatedToken);
+
+            var jwtToken = (JwtSecurityToken)validatedToken;
+            var userId = jwtToken.Claims.First(x => x.Type == JwtRegisteredClaimNames.Sub).Value;
+            var purpose = jwtToken.Claims.FirstOrDefault(x => x.Type == "purpose")?.Value;
+
+            bool matches = userId == user.Id.ToString() && purpose == "trusted_device";
+            if (matches)
+            {
+                _logger.LogInformation("Trusted device token validated successfully for user {Email}", user.Email);
+            }
+            else
+            {
+                _logger.LogWarning("Trusted device token found but userId mismatch or wrong purpose for user {Email}. UserId: {UserId}, Purpose: {Purpose}", user.Email, userId, purpose);
+            }
+            return matches;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning("Trusted device token validation failed for user {Email}: {Message}", user.Email, ex.Message);
+            return false;
+        }
     }
 
     // POST /auth/forgot-password
@@ -250,283 +341,67 @@ public class AuthController : ControllerBase
     [HttpPost("reset-password")]
     public async Task<IActionResult> ResetPassword([FromBody] ResetPasswordRequest request)
     {
-        // Hash the incoming token using the same algorithm used at storage time.
-        string incomingHash = Convert.ToHexString(
+        // Step 1: Compute hash of the provided reset token.
+        string tokenHash = Convert.ToHexString(
             SHA256.HashData(Encoding.UTF8.GetBytes(request.Token)))
             .ToLowerInvariant();
 
-        var tokenRecord = await _db.PasswordResetTokens
+        // Step 2: Find matching valid token.
+        var record = await _db.PasswordResetTokens
             .Include(p => p.User)
-            .FirstOrDefaultAsync(p => p.Token == incomingHash && p.ExpiresAt > DateTime.UtcNow);
+            .FirstOrDefaultAsync(p => p.Token == tokenHash && p.ExpiresAt > DateTime.UtcNow);
 
-        if (tokenRecord == null)
+        if (record == null)
         {
             return BadRequest(new { error = "Invalid or expired reset token." });
         }
 
-        tokenRecord.User.PasswordHash = _hasher.Hash(request.NewPassword);
-
-        _db.PasswordResetTokens.Remove(tokenRecord);
-        await _db.SaveChangesAsync();
-
-        return Ok(new { message = "Password reset successfully." });
-    }
-
-    // PUT /auth/account
-    [Authorize]
-    [HttpPut("account")]
-    public async Task<IActionResult> UpdateAccount([FromBody] UpdateAccountRequest request)
-    {
-        var userId = int.Parse(User.FindFirstValue(ClaimTypes.NameIdentifier)!);
-
-        var user = await _db.Users.SingleOrDefaultAsync(u => u.Id == userId);
-
-        bool credentialsValid;
-        try
-        {
-            credentialsValid = user != null && _hasher.Verify(request.CurrentPassword, user.PasswordHash);
-        }
-        catch (BCrypt.Net.SaltParseException)
-        {
-            return Unauthorized(new { error = "Invalid credentials." });
-        }
-
-        if (!credentialsValid)
-            return Unauthorized(new { error = "Invalid credentials." });
-
-        // At least one of newEmail or newPassword must be provided.
-        bool hasNewEmail = !string.IsNullOrWhiteSpace(request.NewEmail);
-        bool hasNewPassword = !string.IsNullOrWhiteSpace(request.NewPassword);
-
-        if (!hasNewEmail && !hasNewPassword)
-            return BadRequest(new { error = "At least one of newEmail or newPassword must be provided." });
-
-        if (hasNewEmail && request.NewEmail != user!.Email)
-        {
-            var newEmailNormalised = request.NewEmail!.ToLowerInvariant();
-            bool taken = await _db.Users.AnyAsync(u => u.Email == newEmailNormalised);
-            if (taken)
-                return Conflict(new { error = "Email already in use." });
-
-            user.Email = newEmailNormalised;
-        }
-
-        if (hasNewPassword)
-        {
-            user!.PasswordHash = _hasher.Hash(request.NewPassword!);
-        }
+        // Step 3: Update user password and clear token.
+        record.User.PasswordHash = _hasher.Hash(request.NewPassword);
+        _db.PasswordResetTokens.Remove(record);
 
         await _db.SaveChangesAsync();
-        return Ok(new { message = "Account updated." });
+
+        return Ok(new { message = "Password reset successfully. You can now log in." });
     }
 
-    // DELETE /auth/account
-    [Authorize]
-    [HttpDelete("account")]
-    public async Task<IActionResult> DeleteAccount([FromBody] DeleteAccountRequest request)
+    // POST /auth/logout
+    [HttpPost("logout")]
+    public async Task<IActionResult> Logout()
     {
-        var userId = int.Parse(User.FindFirstValue(ClaimTypes.NameIdentifier)!);
+        // Optional: Perform server-side session cleanup if needed.
+        // For stateless JWT, logging out typically involves the client discarding the token.
+        // If Refresh Tokens were stored in a DB/Redis, they would be invalidated here.
+        
+        // GH-22: Clear the trusted_device cookie on logout if you want logout to reset 2FA
+        Response.Cookies.Delete("trusted_device");
 
-        var user = await _db.Users.SingleOrDefaultAsync(u => u.Id == userId);
-
-        bool credentialsValid;
-        try
-        {
-            credentialsValid = user != null && _hasher.Verify(request.CurrentPassword, user.PasswordHash);
-        }
-        catch (BCrypt.Net.SaltParseException)
-        {
-            return Unauthorized(new { error = "Invalid credentials." });
-        }
-
-        if (!credentialsValid)
-            return Unauthorized(new { error = "Invalid credentials." });
-
-        _db.Users.Remove(user!);
-        await _db.SaveChangesAsync();
-
-        _logger.LogWarning("Account deleted for user id {UserId}", userId);
-
-        return Ok(new { message = "Account deleted." });
+        return Ok(new { message = "Logged out successfully." });
     }
 
-    // ── Passkey / WebAuthn Endpoints ──────────────────────────────────────────
-
-    // POST /auth/passkey/register-options
-    [HttpPost("passkey/register-options")]
-    public async Task<IActionResult> PasskeyRegisterOptions([FromBody] PasskeyRegisterOptionsRequest request)
+    // GET /auth/me
+    [HttpGet("me")]
+    [Microsoft.AspNetCore.Authorization.Authorize]
+    public async Task<IActionResult> Me()
     {
-        var email = request.Email.ToLowerInvariant();
-        var user = await _db.Users
-            .Include(u => u.PasskeyCredentials)
-            .FirstOrDefaultAsync(u => u.Email == email);
-
-        if (user == null)
-            return NotFound(new { error = "User not found." });
-
-        var fido2User = new Fido2User
+        // The [Authorize] attribute ensures this only runs for valid JWT tokens.
+        // The token claims are available via the User property.
+        var userIdString = User.FindFirst(JwtRegisteredClaimNames.Sub)?.Value;
+        if (!int.TryParse(userIdString, out int userId))
         {
-            Id          = Encoding.UTF8.GetBytes(user.Id.ToString()),
-            Name        = user.Email,
-            DisplayName = user.Email
-        };
-
-        var existingCredentials = user.PasskeyCredentials
-            .Select(c => new PublicKeyCredentialDescriptor(c.CredentialId))
-            .ToList();
-
-        var authenticatorSelection = new AuthenticatorSelection
-        {
-            UserVerification = UserVerificationRequirement.Required,
-            RequireResidentKey = true
-        };
-
-        var options = _fido2.RequestNewCredential(
-            fido2User,
-            existingCredentials,
-            authenticatorSelection,
-            AttestationConveyancePreference.None,
-            null!);
-
-        var nonceBytes = new byte[32];
-        RandomNumberGenerator.Fill(nonceBytes);
-        string nonce = Base64Url.Encode(nonceBytes);
-
-        _challengeStore.StoreChallenge(nonce, options.Challenge, TimeSpan.FromMinutes(5));
-
-        return Ok(new { nonce, options });
-    }
-
-    // POST /auth/passkey/register-complete
-    [HttpPost("passkey/register-complete")]
-    public async Task<IActionResult> PasskeyRegisterComplete([FromBody] PasskeyRegisterCompleteRequest request)
-    {
-        if (!_challengeStore.TryConsumeChallenge(request.Nonce, out var challenge))
-            return BadRequest(new { error = "Invalid or expired challenge." });
-
-        // Reconstruct the original options with the stored challenge so Fido2NetLib
-        // can validate the clientDataJSON hash.
-        var options = new CredentialCreateOptions { Challenge = challenge };
-
-        Fido2.CredentialMakeResult result;
-        try
-        {
-            result = await _fido2.MakeNewCredentialAsync(
-                request.Attestation,
-                options,
-                async (credParams, ct) =>
-                {
-                    var exists = await _db.PasskeyCredentials
-                        .AnyAsync(c => c.CredentialId == credParams.CredentialId, ct);
-                    return !exists;
-                },
-                null,
-                CancellationToken.None);
-        }
-        catch (Fido2VerificationException ex)
-        {
-            return BadRequest(new { error = ex.Message });
+            return Unauthorized();
         }
 
-        var userId = int.Parse(Encoding.UTF8.GetString(result.Result.User.Id));
         var user = await _db.Users.FindAsync(userId);
         if (user == null)
-            return BadRequest(new { error = "User not found." });
-
-        var credential = new PasskeyCredential
         {
-            UserId       = userId,
-            CredentialId = result.Result.CredentialId,
-            PublicKey    = result.Result.PublicKey,
-            SignCount    = result.Result.Counter,
-            AaguidHex    = result.Result.Aaguid == Guid.Empty ? null : result.Result.Aaguid.ToString("N"),
-            CreatedAt    = DateTime.UtcNow,
-            LastUsedAt   = null
-        };
-
-        _db.PasskeyCredentials.Add(credential);
-        user.IsPasskeyEnabled = true;
-        await _db.SaveChangesAsync();
-
-        return Ok(new { message = "Passkey registered." });
-    }
-
-    // POST /auth/passkey/assert-options
-    [HttpPost("passkey/assert-options")]
-    public async Task<IActionResult> PasskeyAssertOptions([FromBody] PasskeyAssertOptionsRequest request)
-    {
-        var email = request.Email.ToLowerInvariant();
-        var user = await _db.Users
-            .Include(u => u.PasskeyCredentials)
-            .FirstOrDefaultAsync(u => u.Email == email);
-
-        if (user == null)
-            return NotFound(new { error = "User not found." });
-
-        if (!user.IsPasskeyEnabled)
-            return BadRequest(new { error = "Passkey authentication is not enabled for this account." });
-
-        var allowedCredentials = user.PasskeyCredentials
-            .Select(c => new PublicKeyCredentialDescriptor(c.CredentialId))
-            .ToList();
-
-        var options = _fido2.GetAssertionOptions(
-            allowedCredentials,
-            UserVerificationRequirement.Required,
-            null!);
-
-        var nonceBytes = new byte[32];
-        RandomNumberGenerator.Fill(nonceBytes);
-        string nonce = Base64Url.Encode(nonceBytes);
-
-        _challengeStore.StoreChallenge(nonce, options.Challenge, TimeSpan.FromMinutes(5));
-
-        return Ok(new { nonce, options });
-    }
-
-    // POST /auth/passkey/assert-complete
-    [HttpPost("passkey/assert-complete")]
-    public async Task<IActionResult> PasskeyAssertComplete([FromBody] PasskeyAssertCompleteRequest request)
-    {
-        if (!_challengeStore.TryConsumeChallenge(request.Nonce, out var challenge))
-            return BadRequest(new { error = "Invalid or expired challenge." });
-
-        var credential = await _db.PasskeyCredentials
-            .Include(c => c.User)
-            .FirstOrDefaultAsync(c => c.CredentialId == request.Assertion.Id);
-
-        if (credential == null)
-            return BadRequest(new { error = "Credential not found." });
-
-        var options = new AssertionOptions { Challenge = challenge };
-
-        AssertionVerificationResult assertionResult;
-        try
-        {
-            assertionResult = await _fido2.MakeAssertionAsync(
-                request.Assertion,
-                options,
-                credential.PublicKey,
-                credential.SignCount,
-                async (handleParams, ct) =>
-                {
-                    // Verify the user handle matches the expected userId encoded as UTF-8 bytes.
-                    var expectedHandle = Encoding.UTF8.GetBytes(credential.UserId.ToString());
-                    return handleParams.UserHandle != null &&
-                           handleParams.UserHandle.SequenceEqual(expectedHandle);
-                },
-                null,
-                CancellationToken.None);
-        }
-        catch (Fido2VerificationException ex)
-        {
-            return BadRequest(new { error = ex.Message });
+            return Unauthorized();
         }
 
-        credential.SignCount  = assertionResult.Counter;
-        credential.LastUsedAt = DateTime.UtcNow;
-        await _db.SaveChangesAsync();
-
-        return Ok(new { message = "Passkey authentication successful.", email = credential.User.Email });
+        return Ok(new {
+            id    = user.Id,
+            email = user.Email,
+            role  = user.Role
+        });
     }
 }

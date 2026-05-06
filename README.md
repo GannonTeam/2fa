@@ -1,185 +1,111 @@
-# 2-FAforDigitalTwin
+# 2FA for Digital Twin
 
-Two-factor authentication system for a Unity-based Digital Twin application.
-This guide takes a new contributor from a bare machine to a fully running backend and Unity scene.
+A comprehensive Two-Factor Authentication (2FA) and Passkey (WebAuthn) system designed for Unity applications with a .NET Core backend.
+
+## Features
+
+- **Email-based 2FA**: Secure 6-digit codes sent via SMTP.
+- **Passkeys (WebAuthn)**: Passwordless authentication support for modern security.
+- **Rate Limiting**: Redis-backed rate limiting to prevent brute-force attacks.
+- **JWT Authentication**: Secure token-based session management.
+- **Unity Integration**: Ready-to-use C# scripts for login, signup, and account management.
+- **Cloud-Ready**: Configuration for production deployment using Brevo and Cloudflare.
 
 ---
 
 ## Prerequisites
 
-Install every tool below before running any command in this guide.
-
 | Tool | Minimum version | Download |
 |------|----------------|----------|
-| .NET SDK | 8.0 | https://dotnet.microsoft.com/download |
-| PostgreSQL | 15 | https://www.postgresql.org/download/ |
-| Docker Desktop (or Docker Engine) | any recent stable | https://www.docker.com/products/docker-desktop/ |
-| Unity Editor | 2021 LTS or later | https://unity.com/download |
+| .NET SDK | 8.0 | [Download](https://dotnet.microsoft.com/download) |
+| PostgreSQL | 15 | [Download](https://www.postgresql.org/download/) |
+| Redis | 6.0 | [Download](https://redis.io/download/) |
+| Unity Editor | 2021 LTS or later | [Download](https://unity.com/download) |
 
 ---
 
-## PostgreSQL Setup
+## Backend Setup
 
-Start PostgreSQL and connect as a superuser, then run the following SQL block to create the
-application database and user:
+### 1. Configuration
 
-```sql
-CREATE DATABASE twofadb;
-CREATE USER twofauser WITH PASSWORD 'changeme';
-GRANT ALL PRIVILEGES ON DATABASE twofadb TO twofauser;
-```
-
-Notes:
-- PostgreSQL must be running and accepting connections on `localhost:5432` (the default port).
-- The password `changeme` is a local-only development default. You are free to choose any password,
-  but you must update `appsettings.Development.json` (see below) to match the value you choose.
-
----
-
-## Redis
-
-Run Redis in Docker:
+Copy `Backend/appsettings.Example.json` to `Backend/appsettings.json` (or `appsettings.Development.json` for local work) and fill in your details.
 
 ```bash
-docker run -d -p 6379:6379 --name redis-2fa redis
+cp Backend/appsettings.Example.json Backend/appsettings.json
 ```
 
-Redis must be reachable at `localhost:6379`. This matches the default value already present in
-`appsettings.json` under `Redis:ConnectionString`.
+Key settings to configure:
+- **ConnectionStrings:DefaultConnection**: Your PostgreSQL connection string.
+- **Email**: SMTP settings for Brevo or your preferred provider.
+- **Redis:ConnectionString**: Connection string for your Redis instance.
+- **Jwt:Key**: A strong random 64-character secret.
+- **Fido2**: Domain and origin settings for Passkey support.
 
----
+### 2. Database Migration
 
-## Mail (Mailhog)
-
-Run Mailhog in Docker for local email capture:
-
-```bash
-docker run -d -p 1025:1025 -p 8025:8025 --name mailhog mailhog/mailhog
-```
-
-Notes:
-- SMTP is on port 1025. No authentication is required.
-- All outgoing emails (2FA codes, password reset links) are captured and visible in the Mailhog
-  web UI at `http://localhost:8025` during development.
-- As an alternative, Brevo (`smtp-relay.brevo.com`, port 587, STARTTLS) can be used for real
-  email delivery. Replace the Mailhog SMTP values in `appsettings.Development.json` with your
-  Brevo login and SMTP API key. No C# changes are needed to switch between the two.
-
----
-
-## appsettings.Development.json
-
-`appsettings.Development.json` is git-ignored and must be created manually in the `Backend/`
-directory. Create the file with the following content and adjust any values to match your local
-environment:
-
-```json
-{
-  "Logging": {
-    "LogLevel": {
-      "Default": "Information",
-      "Microsoft.AspNetCore": "Warning"
-    }
-  },
-  "ConnectionStrings": {
-    "DefaultConnection": "Host=localhost;Port=5432;Database=twofadb;Username=twofauser;Password=changeme"
-  },
-  "Email": {
-    "SmtpHost": "localhost",
-    "SmtpPort": 1025,
-    "SmtpUsername": "",
-    "SmtpPassword": "",
-    "SenderAddress": "noreply@example.com",
-    "SenderName": "2FA System"
-  },
-  "RateLimit": {
-    "MaxFailedAttempts": 5,
-    "WindowMinutes": 15
-  },
-  "Redis": {
-    "ConnectionString": "localhost:6379"
-  }
-}
-```
-
-### Key reference
-
-- `ConnectionStrings:DefaultConnection` — Npgsql connection string for PostgreSQL. Adjust
-  `Password` to match the value you used when creating the database user in the PostgreSQL
-  setup step above.
-- `Email:SmtpHost` / `Email:SmtpPort` — Set to `localhost` / `1025` for Mailhog. Set to
-  `smtp-relay.brevo.com` / `587` to use Brevo for real email delivery.
-- `Email:SmtpUsername` / `Email:SmtpPassword` — Leave empty for Mailhog. Set to your Brevo
-  login and SMTP API key when using Brevo.
-- `RateLimit:MaxFailedAttempts` / `RateLimit:WindowMinutes` — Controls the Redis-backed
-  failed-login lockout window. With the defaults, five failed attempts within 15 minutes
-  triggers a lockout.
-- `Redis:ConnectionString` — StackExchange.Redis connection string. Must match the address
-  Redis is actually running on.
-
----
-
-## Database Migrations
-
-`dotnet-ef` is the EF Core global tool and is not bundled with the .NET SDK. Install it once if
-it is not already present:
-
-```bash
-dotnet tool install --global dotnet-ef
-```
-
-Then apply all migrations from the `Backend/` directory:
+Ensure PostgreSQL is running, then apply migrations:
 
 ```bash
 cd Backend
 dotnet ef database update
 ```
 
-All five existing migrations will be applied in order, ending with `AddPasskeySupport`.
-
----
-
-## Running the Backend
+### 3. Running the Service
 
 ```bash
-cd Backend
 dotnet run
 ```
-
-Notes:
-- The backend starts on `http://localhost:5000` (HTTP only; HTTPS redirection is disabled in
-  development).
-- The API base path is `/auth/`.
-- Use `dotnet watch run` instead of `dotnet run` to enable automatic reload on file changes.
+The backend will default to `http://localhost:5000`.
 
 ---
 
-## Unity Scene Wiring
+## Email Setup (Brevo)
 
-`AuthScene.unity` is not committed to source control and must be created fresh in every new clone.
+This project is configured to use [Brevo](https://www.brevo.com/) (formerly Sendinblue) for reliable email delivery.
 
-1. Open the repository root in Unity Editor. Unity will import the `Assets/` folder automatically.
-2. Create a new scene named `AuthScene` (File > New Scene) and save it to
-   `Assets/Scenes/AuthScene.unity`.
-3. Create an empty `GameObject` named `UIManager` and attach the `UIManager` script to it.
-4. Create an empty `GameObject` named `ApiClient` and attach the `ApiClient` script to it.
-5. In the `UIManager` Inspector, wire each panel `GameObject` reference to the corresponding
-   `Canvas/Panel` child: SignUpPanel, LoginPanel, TwoFactorPanel, ForgotPasswordPanel,
-   FailedLoginPanel, AccountPanel.
-6. Ensure both `UIManager` and `ApiClient` are at the root of the scene hierarchy — not children
-   of other GameObjects. Both scripts call `DontDestroyOnLoad(gameObject)` in `Awake()`, and
-   Unity will throw a runtime exception if either script is attached to a non-root object.
-7. Press Play to verify that the SignUp panel appears and that HTTP requests from `ApiClient`
-   reach `http://localhost:5000`.
+1. Create a Brevo account.
+2. Go to **Transactional > Configuration > SMTP & API**.
+3. Create a new SMTP Key.
+4. Update `appsettings.json`:
+   - `SmtpHost`: `smtp-relay.brevo.com`
+   - `SmtpPort`: `587`
+   - `SmtpUsername`: Your Brevo login email.
+   - `SmtpPassword`: Your generated SMTP Key.
 
 ---
 
-## Verification Checklist
+## Deployment & Cloudflare
 
-Use this checklist to confirm the full stack is operational after setup:
+### Cloudflare Tunnel
 
-- [ ] `dotnet run` from `Backend/` starts without error and listens on port 5000.
-- [ ] `POST http://localhost:5000/auth/signup` with a JSON body returns `201 Created`.
-- [ ] The Mailhog UI at `http://localhost:8025` shows the 2FA email after a successful login.
-- [ ] Redis is reachable: `docker exec redis-2fa redis-cli ping` returns `PONG`.
-- [ ] Unity Play Mode shows the SignUp panel without console errors.
+To expose your backend securely without opening ports, use a Cloudflare Tunnel:
+
+1. Install `cloudflared` on your server.
+2. Run `cloudflared tunnel login`.
+3. Create a tunnel: `cloudflared tunnel create 2fa-backend`.
+4. Route traffic: `cloudflared tunnel route dns 2fa-backend api.yourdomain.com`.
+5. Run the tunnel: `cloudflared tunnel run --url http://localhost:5000 2fa-backend`.
+
+### SSL/TLS
+
+Cloudflare provides automatic SSL. Ensure your `Fido2:Origins` and `Jwt:Issuer/Audience` in `appsettings.json` reflect your production HTTPS URLs.
+
+---
+
+## Unity Setup
+
+1. Open the repository root in Unity.
+2. Import the `Assets/` folder.
+3. **Configure API URL**: Find the `ApiConfig` ScriptableObject (or create one: `Right Click > Config > ApiConfig`) and set the `Backend Base Url` to your backend address (e.g., `http://localhost:5000/auth/` or `https://api.yourdomain.com/auth/`).
+4. **Scene Setup**:
+   - Add the `UIManager` and `ApiClient` scripts to root GameObjects in your scene.
+   - Link the UI panels (SignUp, Login, TwoFactor, etc.) in the `UIManager` inspector.
+   - Ensure `UIManager` and `ApiClient` have a reference to each other if required by the inspector.
+
+---
+
+## Security Notes
+
+- **Git Integrity**: `appsettings.Development.json` and `appsettings.Production.json` are git-ignored to prevent credential leaks. Always use `appsettings.Example.json` as a template for new environments.
+- **JWT Secrets**: Never commit your real JWT secret key.
+- **CORS**: Update `AllowedOrigins` in `appsettings.json` to restrict API access to your specific domains.

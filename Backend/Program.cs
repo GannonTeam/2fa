@@ -11,12 +11,21 @@ using StackExchange.Redis;
 
 var builder = WebApplication.CreateBuilder(args);
 
+var allowedOrigins = builder.Configuration.GetSection("AllowedOrigins").Get<string[]>() ?? new[] { "http://localhost:3000" };
+
 // ── CORS ──────────────────────────────────────────────────────────────────────
 // Allow any origin for development (Unity desktop client does not use a browser
 // but web tooling during development may require CORS headers).
-builder.Services.AddCors(options =>
-    options.AddDefaultPolicy(policy =>
-        policy.AllowAnyOrigin().AllowAnyHeader().AllowAnyMethod()));
+
+builder.Services.AddCors(options => options.AddPolicy("AppPolicy", policy =>
+{
+    policy
+        .WithOrigins(allowedOrigins)
+        .AllowAnyMethod()
+        .AllowAnyHeader()
+        .AllowCredentials();
+}));
+
 
 // ── Controllers ───────────────────────────────────────────────────────────────
 builder.Services.AddControllers();
@@ -95,6 +104,8 @@ builder.Services.AddHostedService<ChallengeStoreCleanupService>();
 // ─────────────────────────────────────────────────────────────────────────────
 var app = builder.Build();
 
+app.UseCors("AppPolicy");
+
 // AutoMigrate: true is convenient for single-instance dev/staging environments.
 // For production, prefer an explicit migration step in the deployment pipeline
 // (e.g. `dotnet ef database update`) to control timing, allow rollback, and
@@ -109,7 +120,7 @@ if (app.Configuration.GetValue<bool>("AutoMigrate"))
 }
 
 app.UseCors();
-app.UseHttpsRedirection();
+//app.UseHttpsRedirection();
 
 app.UseAuthentication();
 app.UseAuthorization();

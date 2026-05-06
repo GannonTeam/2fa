@@ -1,6 +1,9 @@
-# Development secrets — must never be committed
+# Development and Production secrets — must never be committed
 appsettings.Development.json
+appsettings.Production.json
 Backend/appsettings.Development.json
+Backend/appsettings.Production.json
+Backend/appsettings.Local.json
 
 # .NET build output
 bin/
